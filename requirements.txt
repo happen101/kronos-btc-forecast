@@ -1,0 +1,7 @@
+einops
+huggingface_hub
+safetensors
+numpy
+pandas
+requests
+tqdm
