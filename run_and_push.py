@@ -265,13 +265,13 @@ def forecast_symbol(predictor, cfg):
     if atype == "crypto":
         df_1h, src_1h = fetch_btc_klines("1h", limit=500)
         df_1d, src_1d = fetch_btc_klines("1d", limit=120)
-        lb_1h, pred_1h, bt_len = 360, 24, 24
+        lb_1h, pred_1h, bt_len = 280, 24, 24
         lb_1d, pred_1d = 60, 14
         hist_show_1h, hist_show_1d = 48, 30
     else:
         df_1h, src_1h = fetch_yahoo_klines(sym, "1h")
         df_1d, src_1d = fetch_yahoo_klines(sym, "1d")
-        lb_1h = min(280, len(df_1h))
+        lb_1h = min(200, len(df_1h))
         pred_1h, bt_len = 21, 14
         lb_1d = min(60, len(df_1d))
         pred_1d = 10
@@ -282,13 +282,13 @@ def forecast_symbol(predictor, cfg):
     if atype == "stock" and len(df_1d) < 40:
         note = f"次新股(仅{len(df_1d)}日线)"
 
-    r1h = run_mc(predictor, df_1h.iloc[-lb_1h:].reset_index(drop=True), pred_1h, "1h", atype, n_samples=20)
-    r1d = run_mc(predictor, df_1d.iloc[-lb_1d:].reset_index(drop=True), pred_1d, "1d", atype, n_samples=20)
+    r1h = run_mc(predictor, df_1h.iloc[-lb_1h:].reset_index(drop=True), pred_1h, "1h", atype, n_samples=14)
+    r1d = run_mc(predictor, df_1d.iloc[-lb_1d:].reset_index(drop=True), pred_1d, "1d", atype, n_samples=14)
 
     bt_lb = min(lb_1h, len(df_1h) - bt_len)
     hist_bt = df_1h.iloc[-(bt_lb + bt_len):-bt_len].reset_index(drop=True)
     act_bt = df_1h.iloc[-bt_len:].reset_index(drop=True)
-    rbt = run_mc(predictor, hist_bt, bt_len, "1h", atype, n_samples=12)
+    rbt = run_mc(predictor, hist_bt, bt_len, "1h", atype, n_samples=10)
     act_closes = [round(float(v), 2) for v in act_bt["close"].values]
     pred_arr = np.array(rbt["mean"])
     act_arr = np.array(act_closes)
