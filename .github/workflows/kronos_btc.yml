@@ -1,0 +1,45 @@
+name: Kronos BTC Hourly Forecast
+
+on:
+  schedule:
+    - cron: '5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: kronos-btc-forecast
+  cancel-in-progress: true
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Clone shiyu-coder/Kronos
+        run: git clone --depth 1 https://github.com/shiyu-coder/Kronos.git Kronos
+
+      - name: Cache HuggingFace model weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-kronos-small-v1
+
+      - name: Install CPU PyTorch and Kronos dependencies
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Run Kronos-small forecast and push to VPS
+        env:
+          VPS_PUSH_URL: ${{ secrets.VPS_PUSH_URL }}
+          KRONOS_PUSH_TOKEN: ${{ secrets.KRONOS_PUSH_TOKEN }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+        run: python run_and_push.py
