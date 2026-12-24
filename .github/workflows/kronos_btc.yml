@@ -1,12 +1,10 @@
-name: Kronos BTC Hourly Forecast
+name: Kronos Full Refresh (All 6 Symbols)
 
 on:
-  schedule:
-    - cron: '23 */3 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: kronos-btc-forecast
+  group: kronos-full-refresh
   cancel-in-progress: true
 
 jobs:
@@ -37,9 +35,9 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
-      - name: Run Kronos-small forecast and push to VPS
+      - name: Run full 6-symbol forecast and push
         env:
           VPS_PUSH_URL: ${{ secrets.VPS_PUSH_URL }}
           KRONOS_PUSH_TOKEN: ${{ secrets.KRONOS_PUSH_TOKEN }}
           HF_HUB_DISABLE_TELEMETRY: '1'
-        run: python run_and_push.py
+        run: python run_and_push.py --mode all
