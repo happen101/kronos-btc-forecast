@@ -38,9 +38,17 @@ def is_us_holiday(d):
     return (d.month, d.day) in US_FIXED_HOLIDAYS
 
 
-def next_us_trading_hours(last_ts_utc, n_steps):
+def next_us_trading_hours(last_ts_utc, n_steps, include_ext=True):
     dt = pd.to_datetime(last_ts_utc).tz_convert(ET)
-    session_hours = [(9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30)]
+    if include_ext:
+        # Pre-market (04:00-09:00), Regular (09:30-15:30), Post-market (16:00-19:00) ET = 17 bars/day
+        session_hours = [
+            (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0),
+            (9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30),
+            (16, 0), (17, 0), (18, 0), (19, 0),
+        ]
+    else:
+        session_hours = [(9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30)]
     out = []
     cur_date = dt.date()
     cur_hm = (dt.hour, dt.minute)
@@ -135,12 +143,12 @@ def fetch_btc_klines(interval="15m", limit=360):
     raise RuntimeError(f"BTC {interval} fetch failed: {errs}")
 
 
-def fetch_yahoo_klines(symbol, interval="1h"):
-    rng = "60d" if interval == "1h" else "1y"
+def fetch_yahoo_klines(symbol, interval="1h", include_prepost=False):
+    rng = "30d" if (interval == "1h" and include_prepost) else ("60d" if interval == "1h" else "1y")
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     r = requests.get(
         url,
-        params={"range": rng, "interval": interval, "includePrePost": "false"},
+        params={"range": rng, "interval": interval, "includePrePost": "true" if include_prepost else "false"},
         headers={"User-Agent": UA},
         timeout=20,
     )
@@ -157,15 +165,27 @@ def fetch_yahoo_klines(symbol, interval="1h"):
     for i, t in enumerate(ts):
         if i >= len(c) or c[i] is None:
             continue
+        t_int = int(t)
+        ts_utc = pd.to_datetime(t_int, unit="s", utc=True)
+        # Drop Yahoo's 1-minute stub close tick at 19:59 ET when extended hours enabled
+        if interval == "1h" and include_prepost:
+            dt_et = ts_utc.tz_convert(ET)
+            if dt_et.minute not in (0, 30):
+                continue
         cc = float(c[i])
         oo = float(o[i]) if i < len(o) and o[i] is not None else cc
         hh = float(h[i]) if i < len(h) and h[i] is not None else cc
         ll = float(l[i]) if i < len(l) and l[i] is not None else cc
         vv = float(v[i]) if i < len(v) and v[i] is not None else 0.0
-        amt = vv * (oo + hh + ll + cc) / 4.0
+        # Yahoo returns volume=0 for all pre/post-market 1h bars (~57% of bars); use Kronos OHLC-only mode uniformly to avoid fake volume cliffs
+        if interval == "1h" and include_prepost:
+            vv = 0.0
+            amt = 0.0
+        else:
+            amt = vv * (oo + hh + ll + cc) / 4.0
         rows.append({
-            "ts": int(t),
-            "timestamps": pd.to_datetime(int(t), unit="s", utc=True),
+            "ts": t_int,
+            "timestamps": ts_utc,
             "open": oo,
             "high": hh,
             "low": ll,
@@ -174,7 +194,7 @@ def fetch_yahoo_klines(symbol, interval="1h"):
             "amount": amt,
         })
     df = pd.DataFrame(rows).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    if len(df) > 2 and df.iloc[-1]["volume"] == 0 and df.iloc[-1]["high"] == df.iloc[-1]["low"]:
+    if not include_prepost and len(df) > 2 and df.iloc[-1]["volume"] == 0 and df.iloc[-1]["high"] == df.iloc[-1]["low"]:
         df = df.iloc[:-1].reset_index(drop=True)
     return df.drop(columns=["ts"]), "yahoo"
 
@@ -445,13 +465,14 @@ def forecast_btc_daily_only(predictor):
 
 def forecast_stock(predictor, cfg):
     sym, name = cfg["symbol"], cfg["name"]
-    df_1h, src_1h = fetch_yahoo_klines(sym, "1h")
-    df_1d, _ = fetch_yahoo_klines(sym, "1d")
+    # 1H includes pre-market & after-hours (OHLC-only to avoid Yahoo's 0-volume cliff on extended bars); 1D uses full regular OHLCV
+    df_1h, src_1h = fetch_yahoo_klines(sym, "1h", include_prepost=True)
+    df_1d, _ = fetch_yahoo_klines(sym, "1d", include_prepost=False)
 
-    lb_1h = min(200, len(df_1h))
-    pred_1h, bt_len = 21, 14
+    lb_1h = min(260, len(df_1h))
+    pred_1h, bt_len = 34, 17  # 17 bars/day (04:00-19:00 ET): 34=next 2 full trading days, 17=past 1 full trading day
     lb_1d, pred_1d = min(60, len(df_1d)), 10
-    hist_show_1h = min(42, len(df_1h))
+    hist_show_1h = min(51, len(df_1h))  # ~3 full extended days shown on chart
     hist_show_1d = min(30, len(df_1d))
     note = f"次新股(仅{len(df_1d)}日线)" if len(df_1d) < 40 else ""
 
@@ -475,9 +496,9 @@ def forecast_stock(predictor, cfg):
     bt_cutoff_ts = int(pd.to_datetime(hist_bt["timestamps"].iloc[-1]).timestamp())
 
     print(
-        f"[{sym}] 1H->3d: {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
+        f"[{sym} ext] 1H->2d(34h): {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
         f"1D->10d: {r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%) | "
-        f"BT MAPE={ev['mape_pct']}%, dir={ev['direction_match']}"
+        f"BT MAPE={ev['mape_pct']}%, in80={ev['actual_within_p10_p90_pct']}%, dir={ev['direction_match']}"
     )
 
     return {
@@ -485,11 +506,11 @@ def forecast_stock(predictor, cfg):
         "name": name,
         "asset_type": "stock",
         "note": note,
-        "data_source": src_1h,
+        "data_source": src_1h + "_ext",
         "updated_at_ts": int(time.time()),
         "v1h": {
             "freq": "1h",
-            "horizon_label": "未来3交易日",
+            "horizon_label": "未来2日(含盘前后)",
             "lookback": r1h["lookback"],
             "hist_ts": h1_ts,
             "hist_ohlc": h1_ohlc,
@@ -531,7 +552,7 @@ def forecast_stock(predictor, cfg):
         },
         "vbt": {
             "freq": "1h",
-            "horizon_label": "近2交易日回测",
+            "horizon_label": "近1日(含盘前后)回测",
             "bt_cutoff_ts": bt_cutoff_ts,
             "lookback": rbt["lookback"],
             "hist_ts": bt_h_ts,
