@@ -206,8 +206,24 @@ def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=16, T=1.0, 
     )
     elapsed = round(time.time() - t0, 2)
 
+    opens = np.stack([p["open"].values for p in pred_dfs], axis=0)
+    highs = np.stack([p["high"].values for p in pred_dfs], axis=0)
+    lows = np.stack([p["low"].values for p in pred_dfs], axis=0)
     closes = np.stack([p["close"].values for p in pred_dfs], axis=0)
     last_close = float(df_in["close"].iloc[-1])
+
+    # Ensemble mean OHLC candlesticks (enforcing valid OHLC envelope: low <= min(o,c) <= max(o,c) <= high)
+    m_o = np.mean(opens, axis=0)
+    m_h = np.mean(highs, axis=0)
+    m_l = np.mean(lows, axis=0)
+    m_c = np.mean(closes, axis=0)
+    pred_ohlc = []
+    for i in range(pred_len):
+        oi = float(last_close if i == 0 else m_c[i - 1])
+        ci = float(m_c[i])
+        hi = max(float(m_h[i]), oi, ci)
+        li = min(float(m_l[i]), oi, ci)
+        pred_ohlc.append([round(oi, 2), round(hi, 2), round(li, 2), round(ci, 2)])
 
     hist_win = min(len(df_in) - 1, pred_len)
     hist_closes = df_in["close"].values[-(hist_win + 1):]
@@ -223,6 +239,8 @@ def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=16, T=1.0, 
 
     return {
         "y_ts": y_ts,
+        "pred_ts": [int(pd.to_datetime(t).timestamp()) for t in y_ts],
+        "pred_ohlc": pred_ohlc,
         "lookback": int(len(df_in)),
         "base": round(last_close, 2),
         "elapsed": elapsed,
@@ -272,6 +290,15 @@ def build_bt_eval(rbt, act_closes):
     }
 
 
+def slice_ts_ohlc(df_slice):
+    ts = [int(pd.to_datetime(t).timestamp()) for t in df_slice["timestamps"]]
+    ohlc = [
+        [round(float(r.open), 2), round(float(r.high), 2), round(float(r.low), 2), round(float(r.close), 2)]
+        for r in df_slice.itertuples(index=False)
+    ]
+    return ts, ohlc
+
+
 def forecast_btc_15m(predictor, include_daily=False):
     df_15m, src = fetch_btc_klines("15m", limit=340)
     lb_15m, pred_len, bt_len = min(240, len(df_15m)), 24, 24
@@ -287,6 +314,10 @@ def forecast_btc_15m(predictor, include_daily=False):
 
     h_slice = df_15m.iloc[-48:]
     bt_slice = df_15m.iloc[-48:-bt_len]
+    h_ts, h_ohlc = slice_ts_ohlc(h_slice)
+    bt_h_ts, bt_h_ohlc = slice_ts_ohlc(bt_slice)
+    act_ts, act_ohlc = slice_ts_ohlc(act_bt)
+    bt_cutoff_ts = int(pd.to_datetime(hist_bt["timestamps"].iloc[-1]).timestamp())
 
     out = {
         "symbol": "BTC-USD",
@@ -299,6 +330,10 @@ def forecast_btc_15m(predictor, include_daily=False):
             "freq": "15m",
             "horizon_label": "未来6h",
             "lookback": r15["lookback"],
+            "hist_ts": h_ts,
+            "hist_ohlc": h_ohlc,
+            "pred_ts": r15["pred_ts"],
+            "pred_ohlc": r15["pred_ohlc"],
             "hist_x": fmt_ts(h_slice["timestamps"], "15m", "crypto"),
             "hist_y": [round(float(v), 2) for v in h_slice["close"].values],
             "pred_x": fmt_ts(r15["y_ts"], "15m", "crypto"),
@@ -315,7 +350,13 @@ def forecast_btc_15m(predictor, include_daily=False):
         "vbt": {
             "freq": "15m",
             "horizon_label": "近6h回测",
+            "bt_cutoff_ts": bt_cutoff_ts,
             "lookback": rbt["lookback"],
+            "hist_ts": bt_h_ts,
+            "hist_ohlc": bt_h_ohlc,
+            "pred_ts": act_ts,
+            "pred_ohlc": rbt["pred_ohlc"],
+            "actual_ohlc": act_ohlc,
             "hist_x": fmt_ts(bt_slice["timestamps"], "15m", "crypto"),
             "hist_y": [round(float(v), 2) for v in bt_slice["close"].values],
             "pred_x": fmt_ts(act_bt["timestamps"], "15m", "crypto"),
@@ -336,10 +377,15 @@ def forecast_btc_15m(predictor, include_daily=False):
         df_1d, _ = fetch_btc_klines("1d", limit=100)
         r1d = run_mc(predictor, df_1d.iloc[-60:].reset_index(drop=True), 14, "1d", "crypto", n_samples=16)
         d_slice = df_1d.iloc[-30:]
+        d_ts, d_ohlc = slice_ts_ohlc(d_slice)
         out["v1d"] = {
             "freq": "1d",
             "horizon_label": "未来14天",
             "lookback": r1d["lookback"],
+            "hist_ts": d_ts,
+            "hist_ohlc": d_ohlc,
+            "pred_ts": r1d["pred_ts"],
+            "pred_ohlc": r1d["pred_ohlc"],
             "hist_x": fmt_ts(d_slice["timestamps"], "1d", "crypto"),
             "hist_y": [round(float(v), 2) for v in d_slice["close"].values],
             "pred_x": fmt_ts(r1d["y_ts"], "1d", "crypto"),
@@ -366,6 +412,7 @@ def forecast_btc_daily_only(predictor):
     df_1d, src = fetch_btc_klines("1d", limit=100)
     r1d = run_mc(predictor, df_1d.iloc[-60:].reset_index(drop=True), 14, "1d", "crypto", n_samples=16)
     d_slice = df_1d.iloc[-30:]
+    d_ts, d_ohlc = slice_ts_ohlc(d_slice)
     print(f"[BTC-USD 1D] base={r1d['base']} -> 14d mean={r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%)")
     return {
         "symbol": "BTC-USD",
@@ -376,6 +423,10 @@ def forecast_btc_daily_only(predictor):
             "freq": "1d",
             "horizon_label": "未来14天",
             "lookback": r1d["lookback"],
+            "hist_ts": d_ts,
+            "hist_ohlc": d_ohlc,
+            "pred_ts": r1d["pred_ts"],
+            "pred_ohlc": r1d["pred_ohlc"],
             "hist_x": fmt_ts(d_slice["timestamps"], "1d", "crypto"),
             "hist_y": [round(float(v), 2) for v in d_slice["close"].values],
             "pred_x": fmt_ts(r1d["y_ts"], "1d", "crypto"),
@@ -417,6 +468,11 @@ def forecast_stock(predictor, cfg):
     h1_slice = df_1h.iloc[-hist_show_1h:]
     d1_slice = df_1d.iloc[-hist_show_1d:]
     bt_slice = df_1h.iloc[-hist_show_1h:-bt_len] if len(df_1h) > hist_show_1h else df_1h.iloc[:-bt_len]
+    h1_ts, h1_ohlc = slice_ts_ohlc(h1_slice)
+    d1_ts, d1_ohlc = slice_ts_ohlc(d1_slice)
+    bt_h_ts, bt_h_ohlc = slice_ts_ohlc(bt_slice)
+    act_ts, act_ohlc = slice_ts_ohlc(act_bt)
+    bt_cutoff_ts = int(pd.to_datetime(hist_bt["timestamps"].iloc[-1]).timestamp())
 
     print(
         f"[{sym}] 1H->3d: {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
@@ -435,6 +491,10 @@ def forecast_stock(predictor, cfg):
             "freq": "1h",
             "horizon_label": "未来3交易日",
             "lookback": r1h["lookback"],
+            "hist_ts": h1_ts,
+            "hist_ohlc": h1_ohlc,
+            "pred_ts": r1h["pred_ts"],
+            "pred_ohlc": r1h["pred_ohlc"],
             "hist_x": fmt_ts(h1_slice["timestamps"], "1h", "stock"),
             "hist_y": [round(float(v), 2) for v in h1_slice["close"].values],
             "pred_x": fmt_ts(r1h["y_ts"], "1h", "stock"),
@@ -452,6 +512,10 @@ def forecast_stock(predictor, cfg):
             "freq": "1d",
             "horizon_label": "未来10交易日",
             "lookback": r1d["lookback"],
+            "hist_ts": d1_ts,
+            "hist_ohlc": d1_ohlc,
+            "pred_ts": r1d["pred_ts"],
+            "pred_ohlc": r1d["pred_ohlc"],
             "hist_x": fmt_ts(d1_slice["timestamps"], "1d", "stock"),
             "hist_y": [round(float(v), 2) for v in d1_slice["close"].values],
             "pred_x": fmt_ts(r1d["y_ts"], "1d", "stock"),
@@ -468,7 +532,13 @@ def forecast_stock(predictor, cfg):
         "vbt": {
             "freq": "1h",
             "horizon_label": "近2交易日回测",
+            "bt_cutoff_ts": bt_cutoff_ts,
             "lookback": rbt["lookback"],
+            "hist_ts": bt_h_ts,
+            "hist_ohlc": bt_h_ohlc,
+            "pred_ts": act_ts,
+            "pred_ohlc": rbt["pred_ohlc"],
+            "actual_ohlc": act_ohlc,
             "hist_x": fmt_ts(bt_slice["timestamps"], "1h", "stock"),
             "hist_y": [round(float(v), 2) for v in bt_slice["close"].values],
             "pred_x": fmt_ts(act_bt["timestamps"], "1h", "stock"),
