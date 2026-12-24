@@ -463,10 +463,98 @@ def forecast_btc_daily_only(predictor):
     }
 
 
-def forecast_stock(predictor, cfg):
+def fetch_live_quotes_from_vps():
+    """Fetch live pre/post/regular quotes from the dashboard's /api/quotes endpoint (derived from secret VPS_PUSH_URL)."""
+    push_url = os.environ.get("VPS_PUSH_URL", "").strip()
+    if not push_url:
+        return {}
+    for suffix in ("/api/kronos/forecasts", "/api/kronos/btc"):
+        if push_url.endswith(suffix):
+            q_url = push_url[:-len(suffix)] + "/api/quotes"
+            break
+    else:
+        return {}
+    try:
+        r = requests.get(q_url, timeout=15)
+        if r.status_code == 200:
+            return r.json().get("data") or {}
+    except Exception:
+        # Never log URL/IP in public workflow logs
+        pass
+    return {}
+
+
+def align_us_ext_slot(ts_sec):
+    """Map a live Unix timestamp during US extended/regular hours to its 1H candle slot (UTC Timestamp), or None if overnight closed."""
+    dt_et = datetime.fromtimestamp(int(ts_sec), tz=timezone.utc).astimezone(ET)
+    if dt_et.weekday() >= 5 or is_us_holiday(dt_et.date()):
+        return None
+    hm = dt_et.hour * 60 + dt_et.minute
+    # Pre-market: 04:00 - 09:29 ET -> 04:00..09:00
+    if 240 <= hm < 570:
+        slot = datetime(dt_et.year, dt_et.month, dt_et.day, dt_et.hour, 0, tzinfo=ET)
+    # Regular: 09:30 - 15:59 ET -> 09:30, 10:30, ..., 15:30
+    elif 570 <= hm < 960:
+        h = dt_et.hour if dt_et.minute >= 30 else dt_et.hour - 1
+        slot = datetime(dt_et.year, dt_et.month, dt_et.day, max(9, h), 30, tzinfo=ET)
+    # Post-market: 16:00 - 19:59 ET -> 16:00..19:00
+    elif 960 <= hm < 1200:
+        slot = datetime(dt_et.year, dt_et.month, dt_et.day, dt_et.hour, 0, tzinfo=ET)
+    else:
+        return None
+    return pd.Timestamp(slot.astimezone(timezone.utc))
+
+
+def inject_live_ext_candle(df_1h, quote_obj):
+    """When Yahoo's 1H chart API lags during pre/post-market, anchor the live extended-hours quote as the latest bar."""
+    if not quote_obj or len(df_1h) == 0:
+        return df_1h, False
+    state = str(quote_obj.get("state") or "")
+    ext = quote_obj.get("ext")
+    live_px, live_ts = None, None
+    if isinstance(ext, dict) and ext.get("price") is not None:
+        live_px = float(ext["price"])
+        live_ts = int(ext.get("ts") or time.time())
+    elif state == "REGULAR" and quote_obj.get("price") is not None:
+        live_px = float(quote_obj["price"])
+        live_ts = int(quote_obj.get("ts") or time.time())
+    if live_px is None or live_px <= 0:
+        return df_1h, False
+
+    slot_ts = align_us_ext_slot(live_ts)
+    if slot_ts is None:
+        return df_1h, False
+
+    last_ts = pd.to_datetime(df_1h["timestamps"].iloc[-1])
+    last_close = float(df_1h["close"].iloc[-1])
+    df_out = df_1h.copy()
+
+    if slot_ts > last_ts:
+        new_row = pd.DataFrame([{
+            "timestamps": slot_ts,
+            "open": last_close,
+            "high": max(last_close, live_px),
+            "low": min(last_close, live_px),
+            "close": live_px,
+            "volume": 0.0,
+            "amount": 0.0,
+        }])
+        df_out = pd.concat([df_out, new_row], ignore_index=True)
+        return df_out, True
+    elif slot_ts == last_ts:
+        idx = df_out.index[-1]
+        df_out.at[idx, "close"] = live_px
+        df_out.at[idx, "high"] = max(float(df_out.at[idx, "high"]), live_px)
+        df_out.at[idx, "low"] = min(float(df_out.at[idx, "low"]), live_px)
+        return df_out, True
+    return df_1h, False
+
+
+def forecast_stock(predictor, cfg, live_quotes=None):
     sym, name = cfg["symbol"], cfg["name"]
     # 1H includes pre-market & after-hours (OHLC-only to avoid Yahoo's 0-volume cliff on extended bars); 1D uses full regular OHLCV
     df_1h, src_1h = fetch_yahoo_klines(sym, "1h", include_prepost=True)
+    df_1h, injected = inject_live_ext_candle(df_1h, (live_quotes or {}).get(sym))
     df_1d, _ = fetch_yahoo_klines(sym, "1d", include_prepost=False)
 
     lb_1h = min(260, len(df_1h))
@@ -496,7 +584,7 @@ def forecast_stock(predictor, cfg):
     bt_cutoff_ts = int(pd.to_datetime(hist_bt["timestamps"].iloc[-1]).timestamp())
 
     print(
-        f"[{sym} ext] 1H->2d(34h): {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
+        f"[{sym} ext{'+live' if injected else ''}] 1H->2d(34h): {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
         f"1D->10d: {r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%) | "
         f"BT MAPE={ev['mape_pct']}%, in80={ev['actual_within_p10_p90_pct']}%, dir={ev['direction_match']}"
     )
@@ -593,6 +681,9 @@ def main():
 
     items = {}
     errors = {}
+    live_quotes = fetch_live_quotes_from_vps() if args.mode in ("stocks", "all") else {}
+    if live_quotes:
+        print(f"Fetched live extended-hours quotes ({len(live_quotes)} symbols)")
 
     if args.mode == "btc_fast":
         try:
@@ -603,7 +694,7 @@ def main():
     elif args.mode == "stocks":
         for cfg in STOCK_TARGETS:
             try:
-                items[cfg["symbol"]] = forecast_stock(predictor, cfg)
+                items[cfg["symbol"]] = forecast_stock(predictor, cfg, live_quotes=live_quotes)
             except Exception as e:
                 errors[cfg["symbol"]] = type(e).__name__
                 print(f"[{cfg['symbol']}] FAILED: {type(e).__name__}")
@@ -620,7 +711,7 @@ def main():
             print(f"[BTC-USD] FAILED: {type(e).__name__}")
         for cfg in STOCK_TARGETS:
             try:
-                items[cfg["symbol"]] = forecast_stock(predictor, cfg)
+                items[cfg["symbol"]] = forecast_stock(predictor, cfg, live_quotes=live_quotes)
             except Exception as e:
                 errors[cfg["symbol"]] = type(e).__name__
                 print(f"[{cfg['symbol']}] FAILED: {type(e).__name__}")
