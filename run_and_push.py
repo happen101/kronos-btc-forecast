@@ -29,8 +29,11 @@ STOCK_TARGETS = [
     {"symbol": "NVDA", "name": "英伟达", "asset_type": "stock"},
     {"symbol": "AMD", "name": "AMD", "asset_type": "stock"},
     {"symbol": "MU", "name": "美光", "asset_type": "stock"},
+    {"symbol": "INTC", "name": "英特尔", "asset_type": "stock"},
+    {"symbol": "TSLA", "name": "特斯拉", "asset_type": "stock"},
     {"symbol": "ANT", "name": "Anthropic", "asset_type": "stock"},
     {"symbol": "SPCX", "name": "SpaceX", "asset_type": "stock"},
+    {"symbol": "MP", "name": "MP Materials", "asset_type": "stock"},
 ]
 
 
