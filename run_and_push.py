@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import sys
@@ -21,12 +22,10 @@ UA = (
 )
 ET = ZoneInfo("America/New_York")
 BJT = ZoneInfo("Asia/Shanghai")
-
-# Fixed major US market holidays (month, day) for future timestamp generation
 US_FIXED_HOLIDAYS = {(1, 1), (6, 19), (7, 4), (12, 25)}
 
-TARGETS = [
-    {"symbol": "BTC-USD", "name": "比特币", "asset_type": "crypto"},
+BTC_TARGET = {"symbol": "BTC-USD", "name": "比特币", "asset_type": "crypto"}
+STOCK_TARGETS = [
     {"symbol": "NVDA", "name": "英伟达", "asset_type": "stock"},
     {"symbol": "AMD", "name": "AMD", "asset_type": "stock"},
     {"symbol": "MU", "name": "美光", "asset_type": "stock"},
@@ -70,7 +69,7 @@ def next_us_trading_days(last_ts_utc, n_steps):
     return pd.Series(out)
 
 
-def fetch_binance_vision(interval="1h", limit=500):
+def fetch_binance_vision(interval="15m", limit=360):
     url = "https://data-api.binance.vision/api/v3/klines"
     r = requests.get(url, params={"symbol": "BTCUSDT", "interval": interval, "limit": limit}, timeout=20)
     r.raise_for_status()
@@ -92,8 +91,8 @@ def fetch_binance_vision(interval="1h", limit=500):
     return df[df["is_closed"]].reset_index(drop=True)
 
 
-def fetch_okx(interval="1h", limit=500):
-    bar = {"1h": "1H", "1d": "1Dutc"}[interval]
+def fetch_okx(interval="15m", limit=360):
+    bar = {"15m": "15m", "1h": "1H", "1d": "1Dutc"}[interval]
     url = "https://www.okx.com/api/v5/market/candles"
     rows, after = [], None
     while len(rows) < limit:
@@ -124,7 +123,7 @@ def fetch_okx(interval="1h", limit=500):
     return df[df["is_closed"]].tail(limit).reset_index(drop=True).drop(columns=["ts_ms"])
 
 
-def fetch_btc_klines(interval="1h", limit=500):
+def fetch_btc_klines(interval="15m", limit=360):
     errs = []
     for name, fn in [("binance_vision", fetch_binance_vision), ("okx", fetch_okx)]:
         try:
@@ -132,8 +131,8 @@ def fetch_btc_klines(interval="1h", limit=500):
             if len(df) >= 60:
                 return df, name
         except Exception as e:
-            errs.append(f"{name}: {e}")
-    raise RuntimeError(f"BTC {interval} failed: {errs}")
+            errs.append(f"{name}: {type(e).__name__}")
+    raise RuntimeError(f"BTC {interval} fetch failed: {errs}")
 
 
 def fetch_yahoo_klines(symbol, interval="1h"):
@@ -175,13 +174,12 @@ def fetch_yahoo_klines(symbol, interval="1h"):
             "amount": amt,
         })
     df = pd.DataFrame(rows).drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
-    # Drop trailing synthetic 0-volume tick if market just ticked
     if len(df) > 2 and df.iloc[-1]["volume"] == 0 and df.iloc[-1]["high"] == df.iloc[-1]["low"]:
         df = df.iloc[:-1].reset_index(drop=True)
     return df.drop(columns=["ts"]), "yahoo"
 
 
-def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=20, T=1.0, top_p=0.95, seed=42):
+def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=16, T=1.0, top_p=0.95, seed=42):
     torch.manual_seed(seed)
     np.random.seed(seed)
     df_in = df_hist[["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
@@ -189,7 +187,7 @@ def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=20, T=1.0, 
     last_ts = x_ts.iloc[-1]
 
     if asset_type == "crypto":
-        delta = pd.Timedelta(hours=1) if freq == "1h" else pd.Timedelta(days=1)
+        delta = {"15m": pd.Timedelta(minutes=15), "1h": pd.Timedelta(hours=1), "1d": pd.Timedelta(days=1)}[freq]
         y_ts = pd.Series([last_ts + delta * (i + 1) for i in range(pred_len)])
     else:
         y_ts = next_us_trading_hours(last_ts, pred_len) if freq == "1h" else next_us_trading_days(last_ts, pred_len)
@@ -251,74 +249,195 @@ def run_mc(predictor, df_hist, pred_len, freq, asset_type, n_samples=20, T=1.0, 
 
 
 def fmt_ts(ts_series, freq, asset_type):
-    if freq == "1h":
+    if freq in ("15m", "1h"):
         return [pd.to_datetime(t).tz_convert(BJT).strftime("%m-%d %H:%M") for t in ts_series]
     tz = BJT if asset_type == "crypto" else ET
     return [pd.to_datetime(t).tz_convert(tz).strftime("%m-%d") for t in ts_series]
 
 
-def forecast_symbol(predictor, cfg):
-    sym = cfg["symbol"]
-    name = cfg["name"]
-    atype = cfg["asset_type"]
-
-    if atype == "crypto":
-        df_1h, src_1h = fetch_btc_klines("1h", limit=500)
-        df_1d, src_1d = fetch_btc_klines("1d", limit=120)
-        lb_1h, pred_1h, bt_len = 280, 24, 24
-        lb_1d, pred_1d = 60, 14
-        hist_show_1h, hist_show_1d = 48, 30
-    else:
-        df_1h, src_1h = fetch_yahoo_klines(sym, "1h")
-        df_1d, src_1d = fetch_yahoo_klines(sym, "1d")
-        lb_1h = min(200, len(df_1h))
-        pred_1h, bt_len = 21, 14
-        lb_1d = min(60, len(df_1d))
-        pred_1d = 10
-        hist_show_1h = min(42, len(df_1h))
-        hist_show_1d = min(30, len(df_1d))
-
-    note = ""
-    if atype == "stock" and len(df_1d) < 40:
-        note = f"次新股(仅{len(df_1d)}日线)"
-
-    r1h = run_mc(predictor, df_1h.iloc[-lb_1h:].reset_index(drop=True), pred_1h, "1h", atype, n_samples=14)
-    r1d = run_mc(predictor, df_1d.iloc[-lb_1d:].reset_index(drop=True), pred_1d, "1d", atype, n_samples=14)
-
-    bt_lb = min(lb_1h, len(df_1h) - bt_len)
-    hist_bt = df_1h.iloc[-(bt_lb + bt_len):-bt_len].reset_index(drop=True)
-    act_bt = df_1h.iloc[-bt_len:].reset_index(drop=True)
-    rbt = run_mc(predictor, hist_bt, bt_len, "1h", atype, n_samples=10)
-    act_closes = [round(float(v), 2) for v in act_bt["close"].values]
+def build_bt_eval(rbt, act_closes):
     pred_arr = np.array(rbt["mean"])
     act_arr = np.array(act_closes)
     mae = float(np.mean(np.abs(pred_arr - act_arr)))
     mape = float(np.mean(np.abs(pred_arr - act_arr) / np.maximum(act_arr, 1e-8)) * 100)
     in_band = float(np.mean((act_arr >= np.array(rbt["p10"])) & (act_arr <= np.array(rbt["p90"]))) * 100)
     dir_match = bool((act_arr[-1] > rbt["base"]) == (pred_arr[-1] > rbt["base"]))
+    return {
+        "actual_end_close": act_closes[-1],
+        "actual_end_pct": round(float((act_closes[-1] / rbt["base"] - 1.0) * 100), 2),
+        "mae_usd": round(mae, 2),
+        "mape_pct": round(mape, 2),
+        "actual_within_p10_p90_pct": round(in_band, 1),
+        "direction_match": dir_match,
+    }
+
+
+def forecast_btc_15m(predictor, include_daily=False):
+    df_15m, src = fetch_btc_klines("15m", limit=340)
+    lb_15m, pred_len, bt_len = min(240, len(df_15m)), 24, 24
+
+    r15 = run_mc(predictor, df_15m.iloc[-lb_15m:].reset_index(drop=True), pred_len, "15m", "crypto", n_samples=16)
+
+    bt_lb = min(lb_15m, len(df_15m) - bt_len)
+    hist_bt = df_15m.iloc[-(bt_lb + bt_len):-bt_len].reset_index(drop=True)
+    act_bt = df_15m.iloc[-bt_len:].reset_index(drop=True)
+    rbt = run_mc(predictor, hist_bt, bt_len, "15m", "crypto", n_samples=10)
+    act_closes = [round(float(v), 2) for v in act_bt["close"].values]
+    ev = build_bt_eval(rbt, act_closes)
+
+    h_slice = df_15m.iloc[-48:]
+    bt_slice = df_15m.iloc[-48:-bt_len]
+
+    out = {
+        "symbol": "BTC-USD",
+        "name": "比特币",
+        "asset_type": "crypto",
+        "note": "",
+        "data_source": src,
+        "updated_at_ts": int(time.time()),
+        "v1h": {
+            "freq": "15m",
+            "horizon_label": "未来6h",
+            "lookback": r15["lookback"],
+            "hist_x": fmt_ts(h_slice["timestamps"], "15m", "crypto"),
+            "hist_y": [round(float(v), 2) for v in h_slice["close"].values],
+            "pred_x": fmt_ts(r15["y_ts"], "15m", "crypto"),
+            "mean": r15["mean"],
+            "p10": r15["p10"],
+            "p25": r15["p25"],
+            "p50": r15["p50"],
+            "p75": r15["p75"],
+            "p90": r15["p90"],
+            "paths": r15["paths"],
+            "summary": r15["summary"],
+            "base": r15["base"],
+        },
+        "vbt": {
+            "freq": "15m",
+            "horizon_label": "近6h回测",
+            "lookback": rbt["lookback"],
+            "hist_x": fmt_ts(bt_slice["timestamps"], "15m", "crypto"),
+            "hist_y": [round(float(v), 2) for v in bt_slice["close"].values],
+            "pred_x": fmt_ts(act_bt["timestamps"], "15m", "crypto"),
+            "mean": rbt["mean"],
+            "p10": rbt["p10"],
+            "p25": rbt["p25"],
+            "p50": rbt["p50"],
+            "p75": rbt["p75"],
+            "p90": rbt["p90"],
+            "actual": act_closes,
+            "summary": rbt["summary"],
+            "eval": ev,
+            "base": rbt["base"],
+        },
+    }
+
+    if include_daily:
+        df_1d, _ = fetch_btc_klines("1d", limit=100)
+        r1d = run_mc(predictor, df_1d.iloc[-60:].reset_index(drop=True), 14, "1d", "crypto", n_samples=16)
+        d_slice = df_1d.iloc[-30:]
+        out["v1d"] = {
+            "freq": "1d",
+            "horizon_label": "未来14天",
+            "lookback": r1d["lookback"],
+            "hist_x": fmt_ts(d_slice["timestamps"], "1d", "crypto"),
+            "hist_y": [round(float(v), 2) for v in d_slice["close"].values],
+            "pred_x": fmt_ts(r1d["y_ts"], "1d", "crypto"),
+            "mean": r1d["mean"],
+            "p10": r1d["p10"],
+            "p25": r1d["p25"],
+            "p50": r1d["p50"],
+            "p75": r1d["p75"],
+            "p90": r1d["p90"],
+            "paths": r1d["paths"],
+            "summary": r1d["summary"],
+            "base": r1d["base"],
+        }
+
+    print(
+        f"[BTC-USD 15m] base={r15['base']} -> 6h mean={r15['summary']['end_mean']} "
+        f"({r15['summary']['end_mean_pct']}%, up={r15['summary']['upside_prob_pct']}%) | "
+        f"BT MAPE={ev['mape_pct']}%, dir={ev['direction_match']} | t={r15['elapsed']+rbt['elapsed']:.1f}s"
+    )
+    return out
+
+
+def forecast_btc_daily_only(predictor):
+    df_1d, src = fetch_btc_klines("1d", limit=100)
+    r1d = run_mc(predictor, df_1d.iloc[-60:].reset_index(drop=True), 14, "1d", "crypto", n_samples=16)
+    d_slice = df_1d.iloc[-30:]
+    print(f"[BTC-USD 1D] base={r1d['base']} -> 14d mean={r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%)")
+    return {
+        "symbol": "BTC-USD",
+        "name": "比特币",
+        "asset_type": "crypto",
+        "data_source": src,
+        "v1d": {
+            "freq": "1d",
+            "horizon_label": "未来14天",
+            "lookback": r1d["lookback"],
+            "hist_x": fmt_ts(d_slice["timestamps"], "1d", "crypto"),
+            "hist_y": [round(float(v), 2) for v in d_slice["close"].values],
+            "pred_x": fmt_ts(r1d["y_ts"], "1d", "crypto"),
+            "mean": r1d["mean"],
+            "p10": r1d["p10"],
+            "p25": r1d["p25"],
+            "p50": r1d["p50"],
+            "p75": r1d["p75"],
+            "p90": r1d["p90"],
+            "paths": r1d["paths"],
+            "summary": r1d["summary"],
+            "base": r1d["base"],
+        },
+    }
+
+
+def forecast_stock(predictor, cfg):
+    sym, name = cfg["symbol"], cfg["name"]
+    df_1h, src_1h = fetch_yahoo_klines(sym, "1h")
+    df_1d, _ = fetch_yahoo_klines(sym, "1d")
+
+    lb_1h = min(200, len(df_1h))
+    pred_1h, bt_len = 21, 14
+    lb_1d, pred_1d = min(60, len(df_1d)), 10
+    hist_show_1h = min(42, len(df_1h))
+    hist_show_1d = min(30, len(df_1d))
+    note = f"次新股(仅{len(df_1d)}日线)" if len(df_1d) < 40 else ""
+
+    r1h = run_mc(predictor, df_1h.iloc[-lb_1h:].reset_index(drop=True), pred_1h, "1h", "stock", n_samples=14)
+    r1d = run_mc(predictor, df_1d.iloc[-lb_1d:].reset_index(drop=True), pred_1d, "1d", "stock", n_samples=14)
+
+    bt_lb = min(lb_1h, len(df_1h) - bt_len)
+    hist_bt = df_1h.iloc[-(bt_lb + bt_len):-bt_len].reset_index(drop=True)
+    act_bt = df_1h.iloc[-bt_len:].reset_index(drop=True)
+    rbt = run_mc(predictor, hist_bt, bt_len, "1h", "stock", n_samples=10)
+    act_closes = [round(float(v), 2) for v in act_bt["close"].values]
+    ev = build_bt_eval(rbt, act_closes)
 
     h1_slice = df_1h.iloc[-hist_show_1h:]
     d1_slice = df_1d.iloc[-hist_show_1d:]
-    bt_slice = df_1h.iloc[-(hist_show_1h):-bt_len] if len(df_1h) > hist_show_1h else df_1h.iloc[:-bt_len]
+    bt_slice = df_1h.iloc[-hist_show_1h:-bt_len] if len(df_1h) > hist_show_1h else df_1h.iloc[:-bt_len]
 
     print(
-        f"[{sym}] 1H->{pred_1h}: {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
-        f"1D->{pred_1d}: {r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%) | "
-        f"BT: MAE={mae:.2f} ({mape:.2f}%), in80={in_band:.1f}%, dir={dir_match} | "
-        f"t={r1h['elapsed']+r1d['elapsed']+rbt['elapsed']:.1f}s"
+        f"[{sym}] 1H->3d: {r1h['summary']['end_mean']} ({r1h['summary']['end_mean_pct']}%, up={r1h['summary']['upside_prob_pct']}%) | "
+        f"1D->10d: {r1d['summary']['end_mean']} ({r1d['summary']['end_mean_pct']}%) | "
+        f"BT MAPE={ev['mape_pct']}%, dir={ev['direction_match']}"
     )
 
     return {
         "symbol": sym,
         "name": name,
-        "asset_type": atype,
+        "asset_type": "stock",
         "note": note,
         "data_source": src_1h,
+        "updated_at_ts": int(time.time()),
         "v1h": {
+            "freq": "1h",
+            "horizon_label": "未来3交易日",
             "lookback": r1h["lookback"],
-            "hist_x": fmt_ts(h1_slice["timestamps"], "1h", atype),
+            "hist_x": fmt_ts(h1_slice["timestamps"], "1h", "stock"),
             "hist_y": [round(float(v), 2) for v in h1_slice["close"].values],
-            "pred_x": fmt_ts(r1h["y_ts"], "1h", atype),
+            "pred_x": fmt_ts(r1h["y_ts"], "1h", "stock"),
             "mean": r1h["mean"],
             "p10": r1h["p10"],
             "p25": r1h["p25"],
@@ -330,10 +449,12 @@ def forecast_symbol(predictor, cfg):
             "base": r1h["base"],
         },
         "v1d": {
+            "freq": "1d",
+            "horizon_label": "未来10交易日",
             "lookback": r1d["lookback"],
-            "hist_x": fmt_ts(d1_slice["timestamps"], "1d", atype),
+            "hist_x": fmt_ts(d1_slice["timestamps"], "1d", "stock"),
             "hist_y": [round(float(v), 2) for v in d1_slice["close"].values],
-            "pred_x": fmt_ts(r1d["y_ts"], "1d", atype),
+            "pred_x": fmt_ts(r1d["y_ts"], "1d", "stock"),
             "mean": r1d["mean"],
             "p10": r1d["p10"],
             "p25": r1d["p25"],
@@ -345,10 +466,12 @@ def forecast_symbol(predictor, cfg):
             "base": r1d["base"],
         },
         "vbt": {
+            "freq": "1h",
+            "horizon_label": "近2交易日回测",
             "lookback": rbt["lookback"],
-            "hist_x": fmt_ts(bt_slice["timestamps"], "1h", atype),
+            "hist_x": fmt_ts(bt_slice["timestamps"], "1h", "stock"),
             "hist_y": [round(float(v), 2) for v in bt_slice["close"].values],
-            "pred_x": fmt_ts(act_bt["timestamps"], "1h", atype),
+            "pred_x": fmt_ts(act_bt["timestamps"], "1h", "stock"),
             "mean": rbt["mean"],
             "p10": rbt["p10"],
             "p25": rbt["p25"],
@@ -357,21 +480,18 @@ def forecast_symbol(predictor, cfg):
             "p90": rbt["p90"],
             "actual": act_closes,
             "summary": rbt["summary"],
-            "eval": {
-                "actual_end_close": act_closes[-1],
-                "actual_end_pct": round(float((act_closes[-1] / rbt["base"] - 1.0) * 100), 2),
-                "mae_usd": round(mae, 2),
-                "mape_pct": round(mape, 2),
-                "actual_within_p10_p90_pct": round(in_band, 1),
-                "direction_match": dir_match,
-            },
+            "eval": ev,
             "base": rbt["base"],
         },
     }
 
 
 def main():
-    print("Loading NeoQuasar/Kronos-small & Kronos-Tokenizer-base...")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["btc_fast", "stocks", "all"], default="all")
+    args = parser.parse_args()
+
+    print(f"Starting Kronos-small run (mode={args.mode})...")
     t0 = time.time()
     tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
     model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
@@ -382,40 +502,60 @@ def main():
 
     items = {}
     errors = {}
-    for cfg in TARGETS:
-        sym = cfg["symbol"]
+
+    if args.mode == "btc_fast":
         try:
-            items[sym] = forecast_symbol(predictor, cfg)
+            items["BTC-USD"] = forecast_btc_15m(predictor, include_daily=False)
         except Exception as e:
-            errors[sym] = str(e)
-            print(f"[{sym}] FAILED: {e}")
+            errors["BTC-USD"] = type(e).__name__
+            print(f"[BTC-USD] FAILED: {type(e).__name__}")
+    elif args.mode == "stocks":
+        for cfg in STOCK_TARGETS:
+            try:
+                items[cfg["symbol"]] = forecast_stock(predictor, cfg)
+            except Exception as e:
+                errors[cfg["symbol"]] = type(e).__name__
+                print(f"[{cfg['symbol']}] FAILED: {type(e).__name__}")
+        # Also keep BTC 1D daily forecast fresh during hourly stock runs
+        try:
+            items["BTC-USD"] = forecast_btc_daily_only(predictor)
+        except Exception as e:
+            errors["BTC-USD-1D"] = type(e).__name__
+    else:  # all
+        try:
+            items["BTC-USD"] = forecast_btc_15m(predictor, include_daily=True)
+        except Exception as e:
+            errors["BTC-USD"] = type(e).__name__
+            print(f"[BTC-USD] FAILED: {type(e).__name__}")
+        for cfg in STOCK_TARGETS:
+            try:
+                items[cfg["symbol"]] = forecast_stock(predictor, cfg)
+            except Exception as e:
+                errors[cfg["symbol"]] = type(e).__name__
+                print(f"[{cfg['symbol']}] FAILED: {type(e).__name__}")
 
     if not items:
-        raise RuntimeError(f"All symbols failed: {errors}")
+        raise RuntimeError(f"All targets failed: {errors}")
 
     payload = {
         "updated_at_ts": int(time.time()),
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
         "model": "NeoQuasar/Kronos-small",
-        "source": "github-actions",
+        "source": f"github-actions ({args.mode})",
         "symbols": list(items.keys()),
         "errors": errors,
         "items": items,
     }
 
-    with open("kronos_forecasts_latest.json", "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-
     push_url = os.environ.get("VPS_PUSH_URL", "").strip()
     push_token = os.environ.get("KRONOS_PUSH_TOKEN", "").strip()
     if not push_url or not push_token:
-        raise RuntimeError("Missing VPS_PUSH_URL or KRONOS_PUSH_TOKEN secret")
+        raise RuntimeError("Missing push endpoint or token secret")
 
     if push_url.endswith("/api/kronos/btc"):
         push_url = push_url[:-len("/api/kronos/btc")] + "/api/kronos/forecasts"
 
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    last_err = None
     for attempt in range(1, 4):
         try:
             resp = requests.post(
@@ -424,14 +564,15 @@ def main():
                 data=raw,
                 timeout=30,
             )
-            resp.raise_for_status()
-            print(f"Push succeeded (attempt {attempt}, {len(raw)} bytes): {resp.text}")
-            return
+            if resp.status_code == 200:
+                print(f"Push succeeded (attempt {attempt}, {len(raw)} bytes, symbols={list(items.keys())})")
+                return
+            print(f"Push attempt {attempt} returned HTTP {resp.status_code}")
         except Exception as e:
-            last_err = e
-            print(f"Push attempt {attempt} failed: {e}")
-            time.sleep(5)
-    raise RuntimeError(f"Failed to push forecasts to VPS: {last_err}")
+            # Never log raw URL or IP in public workflow logs
+            print(f"Push attempt {attempt} failed: {type(e).__name__}")
+        time.sleep(5)
+    raise RuntimeError("Failed to push forecasts after 3 attempts")
 
 
 if __name__ == "__main__":
